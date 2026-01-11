@@ -7,6 +7,7 @@ for reading resources (including any scripts) and executing them if needed.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import mimetypes
 import re
@@ -183,9 +184,19 @@ class SkillResourceMetadata(TypedDict):
 
 def slugify(value: str) -> str:
     """Convert names into stable slug identifiers."""
+    import hashlib
 
+    # Remove non-alphanumeric characters and convert to lowercase
     cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
-    return cleaned or "skill"
+
+    # If the name is non-ASCII (e.g. Japanese), cleaned might be empty or very short.
+    # To prevent collisions, we append a short hash of the original value
+    # if the slug is empty or potentially colliding.
+    if not cleaned or cleaned == "skill":
+        name_hash = hashlib.md5(value.encode("utf-8")).hexdigest()[:8]
+        return f"skill-{name_hash}"
+
+    return cleaned
 
 
 def parse_skill_md(path: Path) -> tuple[SkillMetadata, str]:
@@ -267,6 +278,7 @@ class SkillRegistry:
         self.root = root
         self._skills_by_slug: dict[str, Skill] = {}
         self._skills_by_name: dict[str, Skill] = {}
+        self._visited: set[Path] = set()
 
     @property
     def skills(self) -> tuple[Skill, ...]:
@@ -282,6 +294,7 @@ class SkillRegistry:
         LOGGER.info("Discovering skills in %s", self.root)
         self._skills_by_slug.clear()
         self._skills_by_name.clear()
+        self._visited.clear()
 
         root = self.root.resolve()
         self._scan_directory(root)
@@ -290,6 +303,17 @@ class SkillRegistry:
 
     def _scan_directory(self, directory: Path) -> None:
         """Recursively scan directory for skills (both dirs and zips)."""
+        # Prevent infinite recursion and redundant scans
+        try:
+            resolved = directory.resolve()
+        except (OSError, RuntimeError):
+            LOGGER.warning("Cannot resolve directory %s; skipping", directory)
+            return
+
+        if resolved in self._visited:
+            return
+        self._visited.add(resolved)
+
         # If this directory has SKILL.md, treat it as a dir-based skill
         skill_md_path = directory / SKILL_MARKDOWN
         if skill_md_path.is_file():
@@ -843,7 +867,7 @@ def register_skill_tool(
     bound_resources = resources
 
     @mcp.tool(name=tool_name, description=description)
-    async def _skill_tool(  # type: ignore[unused-ignore]
+    async def _skill_tool(
         task: str,
         ctx: Optional[Context] = None,
     ) -> Mapping[str, Any]:
@@ -859,7 +883,7 @@ def register_skill_tool(
                     "The 'task' parameter must be a non-empty string."
                 )
 
-            instructions = bound_skill.read_body()
+            instructions = await asyncio.to_thread(bound_skill.read_body)
             resource_entries = [
                 {
                     "uri": entry["uri"],
@@ -933,6 +957,16 @@ def register_skill_tool(
                 exc_info=True,
             )
             raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            LOGGER.error(
+                "Unexpected error in skill %s: %s",
+                bound_skill.slug,
+                exc,
+                exc_info=True,
+            )
+            raise ToolError(f"Unexpected error: {exc}") from exc
+
+    return _skill_tool
 
     return _skill_tool
 
@@ -1091,7 +1125,9 @@ def build_server(registry: SkillRegistry) -> FastMCP:
             )
         else:
             try:
-                result = _fetch_resource_json(registry, resource_uri)
+                result = await asyncio.to_thread(
+                    _fetch_resource_json, registry, resource_uri
+                )
             except Exception as exc:  # pragma: no cover - defensive
                 LOGGER.error(
                     "Unexpected error fetching resource %s: %s",
